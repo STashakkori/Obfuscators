@@ -1,172 +1,159 @@
 /*
-  Favicon Mutator - Dynamically mutates the page's favicon by adding subtle pixel noise to red/blue channels.
-  Periodically updates the favicon every 15 seconds without leaking memory or breaking MIME type logic.
-  
-  Useful to break timing assumptions and make detection logic unreliable such as caching or canvas fingerprints.
-  
-  Include it, then deploy it like this: FaviconMutator.run();
-  When you're done, stop it like this: FaviconMutator.stop();
-  
-  $t@$h, QVlx Labs
+  Favicon Mutator - keeps the page's favicon visually the same while changing its exact pixels
+  (and so its bytes) every cycle.
+
+  Every cycle it starts again from the ORIGINAL icon and adds fresh ±1 noise to the red and
+  blue values of visible pixels, so the icon never drifts: no channel ever differs from the
+  original by more than 1 of 255. Green and transparency are never changed.
+
+  What it changes: the bytes of the tab icon this page shows. What it does not change: the
+  favicon file your server sends, the browser's favicon cache, or any canvas that other
+  scripts draw themselves, so it does not by itself defeat canvas fingerprinting.
+
+  Use:
+    await FaviconMutator.run();                 // resolves true once running, false if no icon
+    await FaviconMutator.run({ intervalMs: 5000, verbose: true });
+    FaviconMutator.stop();                      // stops and puts the original icon back
+    FaviconMutator.isRunning();
+
+  It only replaces links whose rel includes the word "icon" (so "icon" and "shortcut icon"),
+  never apple-touch-icon, mask-icon or theme-color. It pauses while faviconStorage is holding
+  data in the tab icon, so the two never fight over it.
+
+  $t@$h, QVLx Labs
 */
 const FaviconMutator = (() => {
-  const MUTATE_INTERVAL_MS = 15000; // Mutation frequency (ms)
-  let lastBlobURL = null; // Tracks last favicon Blob URL for cleanup
-  let intervalHandle = null; // Tracks the setInterval loop for stop()
-  let canvas = null; // Holds mutated canvas across cycles
+  const DEFAULT_INTERVAL_MS = 15000;
+  const FALLBACK_SIZE = 64;            // for SVG icons with no size of their own
 
-  // Ensure <link rel="icon"> exists and is valid. Infers MIME type from extension
-  const ensureInitialFavicon = () => {
-    let link = document.querySelector("link[rel='icon']");
-    if (!link) {
-      const declared = [...document.head.querySelectorAll("link")]
-        .find(e => e.rel.includes("icon"));
-      const href = declared?.href || "/favicon.png";
-      const ext = href.split('.').pop().split('?')[0].toLowerCase();
-      const fallback = `/favicon.${ext}`;
-      const mimeMap = {
-        png: "image/png",
-        ico: "image/x-icon",
-        svg: "image/svg+xml"
-      };
+  let generation = 0;                  // bumped by stop(); a run() still starting checks it
+  let intervalHandle = null;
+  let starting = null;                 // Promise of a run() in progress
+  let original = null;                 // { width, height, pixels }
+  let ourLink = null;                  // the <link> this script manages
+  let ourUrl = null;
+  let oldUrl = null;                   // previous image, released one cycle later
+  let removedLinks = [];               // page icon links taken out, put back by stop()
+  let verbose = false;
 
-      link = document.createElement("link");
-      link.rel = "icon";
-      link.href = fallback;
-      link.type = mimeMap[ext] || "image/png";
-      document.head.appendChild(link);
-    }
-  };
+  const log = (...a) => { if (verbose) console.log("[FaviconMutator]", ...a); };
 
-  // Return candidate favicon URLs with fallback
-  const getFaviconCandidates = () => {
-    const linkEl = document.querySelector("link[rel='icon']");
-    const base = linkEl?.getAttribute("href") || "/favicon.png";
-    const ext = base.split('.').pop().split('?')[0].toLowerCase();
-    return [base, `/favicon.${ext}`];
-  };
+  // Links whose rel contains the token "icon": "icon", "shortcut icon". Not apple-touch-icon.
+  const pageIconLinks = () => [...document.querySelectorAll("link[rel~='icon' i]")]
+    .filter(l => l !== ourLink && !l.hasAttribute("data-favicon-storage"));
 
-  // Fetch favicon from given URL, ensure it's a valid image Blob
-  const fetchImage = async (url) => {
-    try {
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) { throw new Error(`HTTP ${res.status}`); }
-      const blob = await res.blob();
-      if (!blob.type.startsWith("image")) { throw new Error("Not an image"); }
+  const storageActive = () => !!document.querySelector("link[data-favicon-storage]");
 
-      return await new Promise((resolve, reject) => {
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = URL.createObjectURL(blob);
-      });
-    } catch (e) {
-      console.warn("Favicon format not found or invalid:", url);
-      return null;
-    }
-  };
+  // Load through <img>: handles PNG, ICO, GIF, JPEG and SVG whatever MIME type the server sends.
+  const loadImage = (href) => new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = href;
+  });
 
-  // Mutate an image by applying ±1 red/blue noise to every pixel
-  const mutateImage = (img) => {
-    if (!img.width || !img.height) { return null; }
-    const canvas = document.createElement("canvas");
-    canvas.width = img.width;
-    canvas.height = img.height;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    ctx.drawImage(img, 0, 0);
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const d = imgData.data;
-
-    for (let i = 0; i < d.length; i += 4) { // Careful mutation not to corrupt
-      const rNoise = (Math.random() < 0.5 ? -1 : 1);
-      const bNoise = (Math.random() < 0.5 ? -1 : 1);
-      d[i] = Math.min(255, Math.max(0, d[i] + rNoise));
-      d[i + 2] = Math.min(255, Math.max(0, d[i + 2] + bNoise));
-    }
-
-    ctx.putImageData(imgData, 0, 0);
-    return canvas;
-  };
-
-  // Replace favicon with canvas data as a new Blob URL, with safety guards
-  const updateFavicon = (canvas) => {
-    if (!canvas || !canvas.width || !canvas.height) { return; }
-
-    canvas.toBlob(blob => {
-      if (!blob) { return; }
-
-      const newBlobURL = URL.createObjectURL(blob);
-      if (lastBlobURL) { URL.revokeObjectURL(lastBlobURL); }
-      lastBlobURL = newBlobURL;
-
-      document.querySelectorAll("link[rel*='icon']").forEach(e => e.remove());
-
-      const link = document.createElement("link"); // Remove any previous <link rel="icon">
-      link.rel = "icon";
-      link.type = "image/png";
-      link.href = newBlobURL;
-      document.head.appendChild(link);
-
-      // Ensure <link rel="mask-icon"> is present and harmless (blocks browser override)
-      let mask = document.querySelector('link[rel="mask-icon"]');
-      if (!mask) {
-        mask = document.createElement("link");
-        mask.rel = "mask-icon";
-        document.head.appendChild(mask);
+  const readOriginal = async () => {
+    const hrefs = pageIconLinks().map(l => l.href).filter(Boolean);
+    hrefs.push(new URL("/favicon.ico", location.href).href);
+    for (const href of hrefs) {
+      const img = await loadImage(href);
+      if (!img) continue;
+      const width = img.naturalWidth || FALLBACK_SIZE;
+      const height = img.naturalHeight || FALLBACK_SIZE;
+      try {
+        const ctx = Object.assign(document.createElement("canvas"), { width, height })
+          .getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, width, height);
+        return { width, height, pixels: ctx.getImageData(0, 0, width, height).data };
+      } catch {
+        log("Cannot read", href, "(cross-origin without CORS?)");
       }
-      mask.href = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>";
-
-      // Ensure <meta name="theme-color"> is set and not duplicated
-      let theme = document.querySelector('meta[name="theme-color"]');
-      if (!theme) {
-        theme = document.createElement("meta");
-        theme.setAttribute("name", "theme-color");
-        document.head.appendChild(theme);
-      }
-      theme.setAttribute("content", "#000000");
-      
-      console.log("Favicon updated:", link.href);
-    }, "image/png");
-  };
-
-  // Start favicon mutation loop
-  const run = async () => {
-    if (intervalHandle) { return; }
-    ensureInitialFavicon();
-
-    const candidates = getFaviconCandidates();
-    let baseImg = null;
-
-    for (const url of candidates) {
-      baseImg = await fetchImage(url);
-      if (baseImg) { break; }
     }
-
-    if (!baseImg) { console.warn("No favicon image could be loaded."); return; }
-    canvas = mutateImage(baseImg);
-    updateFavicon(canvas);
-
-    // Begin mutation cycle every MUTATE_INTERVAL_MS
-    intervalHandle = setInterval(() => {
-      if (document.visibilityState !== "visible") { return; }
-      canvas = mutateImage(canvas);
-      updateFavicon(canvas);
-    }, MUTATE_INTERVAL_MS);
+    return null;
   };
-  
-  // Stop favicon mutation and clean up memory
+
+  const random = (n) => {
+    const out = new Uint8Array(n);
+    if (window.crypto?.getRandomValues) {
+      for (let i = 0; i < n; i += 65536) crypto.getRandomValues(out.subarray(i, i + 65536));
+    } else {
+      for (let i = 0; i < n; i++) out[i] = Math.random() * 256;
+    }
+    return out;
+  };
+
+  // A fresh noisy copy of the ORIGINAL icon, so changes never pile up.
+  const makeBlob = () => {
+    const { width, height, pixels } = original;
+    const px = new Uint8ClampedArray(pixels);
+    const noise = random(width * height);
+    for (let p = 0, i = 0; i < px.length; p++, i += 4) {
+      if (px[i + 3] === 0) continue;                 // invisible pixel: nothing to change
+      px[i] += noise[p] & 1 ? 1 : -1;                // red  ±1 (clamped)
+      px[i + 2] += noise[p] & 2 ? 1 : -1;            // blue ±1 (clamped)
+    }
+    const canvas = Object.assign(document.createElement("canvas"), { width, height });
+    canvas.getContext("2d").putImageData(new ImageData(px, width, height), 0, 0);
+    return new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+  };
+
+  const cycle = async (gen) => {
+    if (gen !== generation || document.visibilityState === "hidden" || storageActive()) return;
+    const blob = await makeBlob();
+    if (!blob || gen !== generation || storageActive()) return;
+    const url = URL.createObjectURL(blob);
+    if (!ourLink || !ourLink.isConnected) {
+      for (const l of pageIconLinks()) { removedLinks.push({ el: l, parent: l.parentNode, next: l.nextSibling }); l.remove(); }
+      ourLink = document.createElement("link");
+      ourLink.rel = "icon";
+      ourLink.type = "image/png";
+      ourLink.setAttribute("data-favicon-mutator", "");
+      document.head.appendChild(ourLink);
+    }
+    ourLink.href = url;
+    // Release the image from two cycles ago: the browser may still be loading the last one.
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+    oldUrl = ourUrl;
+    ourUrl = url;
+    log("Favicon updated");
+  };
+
+  const run = (options = {}) => {
+    if (intervalHandle) return Promise.resolve(true);
+    if (starting) return starting;
+    verbose = !!options.verbose;
+    const intervalMs = Math.max(1000, Number(options.intervalMs) || DEFAULT_INTERVAL_MS);
+    const gen = generation;
+    starting = (async () => {
+      try {
+        original ??= await readOriginal();
+        if (gen !== generation) return false;            // stop() was called meanwhile
+        if (!original) { console.warn("[FaviconMutator] No favicon could be loaded."); return false; }
+        await cycle(gen);
+        if (gen !== generation) return false;
+        intervalHandle = setInterval(() => cycle(gen), intervalMs);
+        return true;
+      } finally {
+        starting = null;
+      }
+    })();
+    return starting;
+  };
+
   const stop = () => {
-    if (intervalHandle) {
-      clearInterval(intervalHandle);
-      intervalHandle = null;
+    generation++;
+    if (intervalHandle) { clearInterval(intervalHandle); intervalHandle = null; }
+    if (ourLink) { ourLink.remove(); ourLink = null; }
+    for (const { el, parent, next } of removedLinks.reverse()) {
+      (parent?.isConnected ? parent : document.head).insertBefore(el, next?.parentNode === parent ? next : null);
     }
-    if (lastBlobURL) {
-      URL.revokeObjectURL(lastBlobURL);
-      lastBlobURL = null;
-    }
-    console.log("Favicon mutation stopped.");
+    removedLinks = [];
+    const urls = [ourUrl, oldUrl];
+    ourUrl = oldUrl = null;
+    setTimeout(() => urls.forEach(u => u && URL.revokeObjectURL(u)), 1000);
+    log("Stopped; original favicon restored.");
   };
 
-  return { run, stop }; // Public API
+  return Object.freeze({ run, stop, isRunning: () => !!intervalHandle });
 })();
